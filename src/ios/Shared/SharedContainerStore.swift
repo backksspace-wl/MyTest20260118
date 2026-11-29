@@ -3,7 +3,9 @@ import Foundation
 /// Reads and writes PendingShare data to the App Group shared container.
 /// Compiled into both the main app target and the Share Extension target.
 enum SharedContainerStore {
-    static let appGroupID = "group.com.openminis.app"
+    /// [T-sideload-app-group] Resolved at runtime: a re-signed (sideloaded)
+    /// build is entitled to a renamed group, not the hard-coded one.
+    static var appGroupID: String { AppGroupResolver.identifier }
 
     private static let pendingShareKey = "pendingShare"
 
@@ -13,8 +15,7 @@ enum SharedContainerStore {
 
     /// Directory in the shared container for transferring attachment files.
     static var sharedFileDirectory: URL? {
-        FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: appGroupID)?
+        AppGroupResolver.containerURL
             .appendingPathComponent("ShareExtension", isDirectory: true)
     }
 

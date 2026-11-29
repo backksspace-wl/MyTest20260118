@@ -141,6 +141,12 @@ enum SyncV2Bootstrap {
             logger.debug("[SyncCore] v2 disabled (flag off) — staying on v1")
             return
         }
+        // [T-sideload-icloud-gate] A re-signed (sideloaded) build has no iCloud
+        // entitlement, and the transport's CKContainer would raise on init.
+        guard AppGroupResolver.iCloudContainerAvailable else {
+            logger.warning("[SyncCore] v2 not started — this build has no iCloud container entitlement (re-signed / sideloaded)")
+            return
+        }
         guard #available(iOS 17.0, *) else {
             logger.warning("[SyncCore] v2 requires iOS 17+ — disabling")
             return

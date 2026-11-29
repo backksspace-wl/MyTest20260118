@@ -544,6 +544,12 @@ final class CloudSyncEngine: ObservableObject {
             syncStatus = .disabled
             return
         }
+        // [T-sideload-icloud-gate] No iCloud entitlement (re-signed / sideloaded
+        // build): CKContainer(identifier:) would raise an uncaught exception.
+        guard AppGroupResolver.iCloudContainerAvailable else {
+            syncStatus = .disabled
+            return
+        }
         guard syncEngine == nil else { return }
 
         // [T-ios-reboot-keychain-identity-rotation] Refuse to start on a
