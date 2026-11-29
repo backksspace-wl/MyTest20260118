@@ -12,7 +12,9 @@
    - `release`：勾上后会把 IPA 同时发布到本仓库的 Releases（手机上直接下载更方便）。
 3. 跑完后在该次运行页面底部的 **Artifacts** 下载 IPA（外层是 GitHub 打的 zip，解压后就是 `.ipa`）。
 
-首次运行要从源码编译 FFmpeg / LAME / iSH / Alpine rootfs / rclone，耗时较长；这些产物会进 Actions 缓存，之后只要上游的 `deps/` 脚本、iSH 子模块和 Xcode 版本没变，就直接复用，只编 App 本体。
+首次运行要从源码编译 FFmpeg / LAME / iSH / Alpine rootfs / rclone，实测全程约 28 分钟（原生依赖约 7 分钟，App 本体约 20 分钟）。原生依赖会进 Actions 缓存，之后只要上游的 `deps/` 脚本、iSH 子模块和 Xcode 版本没变，就直接复用，只编 App 本体。
+
+如果所有 workflow（包括最简单的）都在排队约 3 分钟后以 `startup_failure` 结束、一个 job 都没有创建，先在 claude.ai 重新关联 GitHub 账号再试。
 
 ## 安装
 
