@@ -1,0 +1,303 @@
+# Builds an unsigned IPA of OpenMinis (https://github.com/OpenMinis/OpenMinis)
+# on a GitHub-hosted macOS runner, following the upstream BUILDING.md.
+#
+# Manual run: Actions -> "Build OpenMinis unsigned IPA" -> Run workflow.
+# The IPA is uploaded as a workflow artifact (and optionally to a Release).
+name: Build OpenMinis unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "OpenMinis branch / tag / commit (e.g. main, 1.15)"
+        required: true
+        default: main
+      configuration:
+        description: "Build configuration"
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      xcode:
+        description: "Xcode version on the runner (empty = runner default, e.g. 26.6)"
+        required: false
+        default: ""
+      release:
+        description: "Also publish the IPA as a GitHub Release in this repository"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - .github/workflows/build-openminis-ipa.yml
+
+permissions:
+  contents: write # only used by the optional "Publish GitHub Release" step
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref || 'main' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26 # arm64, Xcode 26.x
+    timeout-minutes: 180
+    env:
+      UPSTREAM_REF: ${{ inputs.ref || 'main' }}
+      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+      XCODE_INPUT: ${{ inputs.xcode || '' }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+
+    steps:
+      - name: Checkout OpenMinis (with submodules)
+        uses: actions/checkout@v6
+        with:
+          repository: OpenMinis/OpenMinis
+          ref: ${{ env.UPSTREAM_REF }}
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select Xcode and record versions
+        run: |
+          if [ -n "$XCODE_INPUT" ]; then
+            sudo xcode-select -s "/Applications/Xcode_${XCODE_INPUT}.app"
+          fi
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          sw_vers
+          echo "CPUs: $(sysctl -n hw.ncpu)  RAM: $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+          df -h /
+          {
+            echo "UPSTREAM_SHA=$(git rev-parse HEAD)"
+            echo "ISH_SHA=$(git rev-parse HEAD:deps/ish)"
+            echo "XCODE_VER=$(xcodebuild -version | awk 'NR==1{print $2}')"
+          } >> "$GITHUB_ENV"
+
+      - name: Free disk space if needed
+        run: |
+          FREE_GB=$(df -g / | awk 'NR==2{print $4}')
+          echo "Free: ${FREE_GB} GB"
+          if [ "$FREE_GB" -lt 30 ]; then
+            KEEP=$(cd "$(xcode-select -p)/../.." && pwd -P)
+            for x in /Applications/Xcode_*.app; do
+              [ "$(cd "$x" && pwd -P)" = "$KEEP" ] && continue
+              echo "Removing $x"; sudo rm -rf "$x"
+            done
+            df -h /
+          fi
+
+      # ---------------------------------------------------------------------
+      # Native dependencies (FFmpeg, LAME, iSH, Alpine rootfs, rclone).
+      # These take most of the build time, so they are cached and only rebuilt
+      # when the dependency scripts, the iSH submodule or Xcode change.
+      # ---------------------------------------------------------------------
+      - name: Compute native deps cache key
+        id: depskey
+        run: |
+          echo "key=ios-deps-v1-xcode${XCODE_VER}-ish${ISH_SHA}-${{ hashFiles('deps/*.sh', 'deps/ffmpeg-patch/**', 'deps/rclone-mobile/**', 'deps/lame-3.100/configure') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore native deps cache
+        id: depscache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            deps/lame-build
+            deps/frameworks
+            deps/libs
+            deps/include
+            deps/resources
+          key: ${{ steps.depskey.outputs.key }}
+
+      - name: Install build tools (meson, ninja, llvm, lld, libarchive)
+        if: steps.depscache.outputs.cache-hit != 'true'
+        run: |
+          brew install meson ninja llvm libarchive pkg-config
+          # Newer Homebrew ships lld as its own formula; older llvm bundles it.
+          brew install lld || echo "lld formula unavailable, relying on llvm's bundled lld"
+          meson --version
+          /opt/homebrew/opt/llvm/bin/clang --version | head -1
+          # The iSH guest VDSO is an aarch64 Linux ELF linked with lld; fail
+          # early here instead of deep inside the iSH build.
+          T="$RUNNER_TEMP/vdso-check"; mkdir -p "$T"
+          printf 'void f(void){}\n' > "$T/t.c"
+          /opt/homebrew/opt/llvm/bin/clang -target aarch64-linux-gnu -fuse-ld=lld \
+            -nostdlib -shared -fPIC -o "$T/t.so" "$T/t.c"
+          file "$T/t.so"
+          # The cross build must still use Apple's clang.
+          echo "clang on PATH: $(command -v clang)"
+
+      - name: Install Metal Toolchain (enables FFmpeg yadif_videotoolbox)
+        if: steps.depscache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphoneos metal --version
+
+      - name: Set up Go (for rclone)
+        if: steps.depscache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: deps/rclone-mobile/go.mod
+          cache-dependency-path: deps/rclone-mobile/go.sum
+
+      - name: Build LAME
+        if: steps.depscache.outputs.cache-hit != 'true'
+        run: ./deps/build_lame.sh
+
+      - name: Build FFmpeg
+        if: steps.depscache.outputs.cache-hit != 'true'
+        run: ./deps/build_ffmpeg.sh
+
+      - name: Build iSH
+        if: steps.depscache.outputs.cache-hit != 'true'
+        run: ./deps/build_ish.sh
+
+      - name: Prepare Alpine rootfs
+        if: steps.depscache.outputs.cache-hit != 'true'
+        run: ./deps/prepare_alpine_rootfs.sh
+
+      - name: Build rclone XCFramework
+        if: steps.depscache.outputs.cache-hit != 'true'
+        run: ./deps/build_rclone_ios.sh
+
+      - name: Verify native deps
+        run: |
+          set -x
+          for f in \
+            deps/libs/libish.a deps/libs/libish_emu.a deps/libs/libfakefs.a deps/libs/libish_aot.a \
+            deps/include/ish/ish.h \
+            deps/resources/alpine-rootfs.zip \
+            deps/frameworks/FFmpeg.framework/Headers/FFmpeg.h; do
+            test -s "$f"
+          done
+          for d in deps/resources/RootfsPatch.bundle deps/frameworks/Rclone.xcframework \
+            deps/frameworks/{FFmpeg,libavcodec,libavformat,libavutil,libavfilter,libswresample,libswscale}.xcframework; do
+            test -d "$d"
+          done
+          ls -lh deps/libs deps/resources deps/frameworks
+
+      - name: Save native deps cache
+        if: steps.depscache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            deps/lame-build
+            deps/frameworks
+            deps/libs
+            deps/include
+            deps/resources
+          key: ${{ steps.depskey.outputs.key }}
+
+      # ---------------------------------------------------------------------
+      # App
+      # ---------------------------------------------------------------------
+      - name: Prepare build-time customization
+        run: |
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+             src/ios/Configs/ProviderCustomization.xcconfig
+
+      - name: Build Minis.app (code signing disabled)
+        run: |
+          FMT=cat
+          command -v xcbeautify >/dev/null && FMT="xcbeautify --renderer github-actions"
+          xcodebuild \
+            -project src/ios/Minis.xcodeproj \
+            -scheme Minis \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | $FMT
+
+      - name: Package unsigned IPA
+        id: pkg
+        run: |
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/${CONFIGURATION}-iphoneos/Minis.app"
+          test -d "$APP"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          SHORT_SHA="${UPSTREAM_SHA:0:7}"
+          NAME="OpenMinis-${VERSION}-${SHORT_SHA}-${CONFIGURATION}-unsigned"
+
+          STAGE="$RUNNER_TEMP/stage"; OUT="$RUNNER_TEMP/out"
+          rm -rf "$STAGE" "$OUT"; mkdir -p "$STAGE/Payload" "$OUT"
+          ditto "$APP" "$STAGE/Payload/Minis.app"
+          (cd "$STAGE" && zip -qry "$OUT/$NAME.ipa" Payload)
+
+          IPA="$OUT/$NAME.ipa"
+          SHA256=$(shasum -a 256 "$IPA" | awk '{print $1}')
+          SIZE=$(du -h "$IPA" | awk '{print $1}')
+          lipo -info "$APP/Minis"
+          ls "$APP/PlugIns" "$APP/Frameworks" || true
+
+          {
+            echo "name=$NAME"
+            echo "ipa=$IPA"
+            echo "version=$VERSION"
+            echo "short_sha=$SHORT_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## OpenMinis unsigned IPA"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| File | \`$NAME.ipa\` ($SIZE) |"
+            echo "| Version | $VERSION ($BUILD) |"
+            echo "| Upstream | [\`$SHORT_SHA\`](https://github.com/OpenMinis/OpenMinis/commit/$UPSTREAM_SHA) (\`$UPSTREAM_REF\`) |"
+            echo "| Configuration | $CONFIGURATION |"
+            echo "| Xcode | $XCODE_VER |"
+            echo "| SHA-256 | \`$SHA256\` |"
+            echo ""
+            echo "Unsigned: re-sign it with your own tool (Sideloadly, AltStore, SideStore, TrollStore, ...) before installing."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.ipa }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA: ${{ steps.pkg.outputs.ipa }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+          SHORT_SHA: ${{ steps.pkg.outputs.short_sha }}
+        run: |
+          TAG="openminis-${VERSION}-${SHORT_SHA}-${CONFIGURATION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$IPA" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "OpenMinis $VERSION ($SHORT_SHA, $CONFIGURATION, unsigned)" \
+              --notes "Unsigned build of OpenMinis/OpenMinis@$UPSTREAM_SHA (ref: $UPSTREAM_REF), built with Xcode $XCODE_VER. Source: https://github.com/OpenMinis/OpenMinis (GPLv3)."
+          fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
