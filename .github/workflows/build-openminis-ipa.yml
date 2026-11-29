@@ -1,17 +1,15 @@
-# Builds an unsigned IPA of OpenMinis (https://github.com/OpenMinis/OpenMinis)
-# on a GitHub-hosted macOS runner, following the upstream BUILDING.md.
+# Builds an unsigned IPA of the OpenMinis source in this repository on a
+# GitHub-hosted macOS runner, following BUILDING.md.
 #
-# Manual run: Actions -> "Build OpenMinis unsigned IPA" -> Run workflow.
-# The IPA is uploaded as a workflow artifact (and optionally to a Release).
+# Manual run: Actions -> "Build OpenMinis unsigned IPA" -> Run workflow
+# (pick the branch under "Use workflow from"). Pushes to main that touch the
+# iOS build also start it. The IPA is uploaded as a workflow artifact, and
+# optionally to a GitHub Release.
 name: Build OpenMinis unsigned IPA
 
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: "OpenMinis branch / tag / commit (e.g. main, 1.15)"
-        required: true
-        default: main
       configuration:
         description: "Build configuration"
         type: choice
@@ -22,18 +20,25 @@ on:
         required: false
         default: ""
       release:
-        description: "Also publish the IPA as a GitHub Release in this repository"
+        description: "Also publish the IPA as a GitHub Release"
         type: boolean
         default: false
   push:
-    paths:
-      - .github/workflows/build-openminis-ipa.yml
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
+      - "src/android/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
+      - ".github/workflows/sync-upstream.yml"
 
 permissions:
   contents: write # only used by the optional "Publish GitHub Release" step
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref || 'main' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -45,7 +50,6 @@ jobs:
     runs-on: macos-26 # arm64, Xcode 26.x
     timeout-minutes: 180
     env:
-      UPSTREAM_REF: ${{ inputs.ref || 'main' }}
       CONFIGURATION: ${{ inputs.configuration || 'Release' }}
       XCODE_INPUT: ${{ inputs.xcode || '' }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -53,11 +57,9 @@ jobs:
       HOMEBREW_NO_ENV_HINTS: "1"
 
     steps:
-      - name: Checkout OpenMinis (with submodules)
+      - name: Checkout (with submodules)
         uses: actions/checkout@v6
         with:
-          repository: OpenMinis/OpenMinis
-          ref: ${{ env.UPSTREAM_REF }}
           submodules: recursive
           fetch-depth: 1
           persist-credentials: false
@@ -73,7 +75,6 @@ jobs:
           echo "CPUs: $(sysctl -n hw.ncpu)  RAM: $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
           df -h /
           {
-            echo "UPSTREAM_SHA=$(git rev-parse HEAD)"
             echo "ISH_SHA=$(git rev-parse HEAD:deps/ish)"
             echo "XCODE_VER=$(xcodebuild -version | awk 'NR==1{print $2}')"
           } >> "$GITHUB_ENV"
@@ -93,8 +94,8 @@ jobs:
 
       # ---------------------------------------------------------------------
       # Native dependencies (FFmpeg, LAME, iSH, Alpine rootfs, rclone).
-      # These take most of the build time, so they are cached and only rebuilt
-      # when the dependency scripts, the iSH submodule or Xcode change.
+      # Cached; rebuilt only when the dependency scripts/sources, the iSH
+      # submodule or Xcode change.
       # ---------------------------------------------------------------------
       - name: Compute native deps cache key
         id: depskey
@@ -201,8 +202,10 @@ jobs:
       # ---------------------------------------------------------------------
       - name: Prepare build-time customization
         run: |
-          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
-             src/ios/Configs/ProviderCustomization.xcconfig
+          # A committed ProviderCustomization.xcconfig wins; otherwise use the template.
+          [ -f src/ios/Configs/ProviderCustomization.xcconfig ] || \
+            cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+               src/ios/Configs/ProviderCustomization.xcconfig
 
       - name: Build Minis.app (code signing disabled)
         run: |
@@ -229,7 +232,7 @@ jobs:
           test -d "$APP"
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
           BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
-          SHORT_SHA="${UPSTREAM_SHA:0:7}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
           NAME="OpenMinis-${VERSION}-${SHORT_SHA}-${CONFIGURATION}-unsigned"
 
           STAGE="$RUNNER_TEMP/stage"; OUT="$RUNNER_TEMP/out"
@@ -257,7 +260,7 @@ jobs:
             echo "|---|---|"
             echo "| File | \`$NAME.ipa\` ($SIZE) |"
             echo "| Version | $VERSION ($BUILD) |"
-            echo "| Upstream | [\`$SHORT_SHA\`](https://github.com/OpenMinis/OpenMinis/commit/$UPSTREAM_SHA) (\`$UPSTREAM_REF\`) |"
+            echo "| Source | [\`$SHORT_SHA\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA) (\`$GITHUB_REF_NAME\`) |"
             echo "| Configuration | $CONFIGURATION |"
             echo "| Xcode | $XCODE_VER |"
             echo "| SHA-256 | \`$SHA256\` |"
@@ -282,7 +285,7 @@ jobs:
           VERSION: ${{ steps.pkg.outputs.version }}
           SHORT_SHA: ${{ steps.pkg.outputs.short_sha }}
         run: |
-          TAG="openminis-${VERSION}-${SHORT_SHA}-${CONFIGURATION}"
+          TAG="ipa-${VERSION}-${SHORT_SHA}-${CONFIGURATION}"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA" --clobber --repo "$GITHUB_REPOSITORY"
           else
@@ -290,7 +293,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "OpenMinis $VERSION ($SHORT_SHA, $CONFIGURATION, unsigned)" \
-              --notes "Unsigned build of OpenMinis/OpenMinis@$UPSTREAM_SHA (ref: $UPSTREAM_REF), built with Xcode $XCODE_VER. Source: https://github.com/OpenMinis/OpenMinis (GPLv3)."
+              --notes "Unsigned build of $GITHUB_REPOSITORY@$GITHUB_SHA ($GITHUB_REF_NAME), built with Xcode $XCODE_VER. Based on https://github.com/OpenMinis/OpenMinis (GPLv3); source for this build is the commit above."
           fi
 
       - name: Upload build log on failure

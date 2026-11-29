@@ -1,0 +1,93 @@
+# Merges a branch or tag of the upstream OpenMinis repository into the branch
+# this workflow runs on (normally main), keeping local changes. On a conflict
+# nothing is pushed and the conflicting files are listed in the run summary.
+#
+# Manual run: Actions -> "Sync upstream OpenMinis" -> Run workflow.
+name: Sync upstream OpenMinis
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream OpenMinis branch or tag to merge (e.g. main, 1.16)"
+        required: true
+        default: main
+      build:
+        description: "Start the IPA build after a successful merge"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # push the merge
+  actions: write # start the build workflow
+
+concurrency:
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UPSTREAM_URL: https://github.com/OpenMinis/OpenMinis.git
+      UPSTREAM_REF: ${{ inputs.upstream_ref }}
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags "$UPSTREAM_URL" "$UPSTREAM_REF"
+          UP=$(git rev-parse FETCH_HEAD)
+          echo "Upstream $UPSTREAM_REF = $UP"
+
+          if git merge-base --is-ancestor "$UP" HEAD; then
+            echo "Already up to date with upstream \`$UPSTREAM_REF\` (\`${UP:0:7}\`)." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BEFORE=$(git rev-parse HEAD)
+          if ! git merge --no-edit -m "Merge upstream OpenMinis $UPSTREAM_REF (${UP:0:7})" "$UP"; then
+            {
+              echo "## Merge conflicts"
+              echo ""
+              echo "Upstream \`$UPSTREAM_REF\` (\`${UP:0:7}\`) conflicts with local changes in:"
+              echo ""
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+              echo ""
+              echo "Nothing was pushed. Resolve the merge by hand and push it."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            git merge --abort
+            exit 1
+          fi
+
+          # GITHUB_TOKEN cannot push changes under .github/workflows/; if
+          # upstream ever adds workflows this push fails and the merge has to
+          # be pushed by hand.
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "Merged upstream \`$UPSTREAM_REF\` (\`${UP:0:7}\`) into \`$GITHUB_REF_NAME\`:"
+            echo ""
+            git log --oneline --no-merges "$BEFORE..HEAD" | head -50 | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Pushes made with GITHUB_TOKEN do not trigger other workflows, so the
+      # build is started explicitly (workflow_dispatch is allowed).
+      - name: Start IPA build
+        if: steps.merge.outputs.changed == 'true' && inputs.build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build-openminis-ipa.yml --ref "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
