@@ -1476,9 +1476,16 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     // MARK: - Private
 
-    /// Approximate current time string, rounded to the hour for cache stability.
-    var _cachedTimeString: String = ""
-    var _cachedTimeDate: Date = .distantPast
+    /// [T-prompt-cache-frozen-volatile] The volatile parts of the system prompt
+    /// (approximate time, recent daily memory logs), captured once and reused
+    /// by every turn while this session's prompt cache can still be warm. See
+    /// `refreshVolatilePromptSnapshotIfCold()` in AIChatViewModel+SystemPrompt.swift.
+    var _promptSnapshotLoaded = false
+    var _promptSnapshotSessionId: String?
+    var _promptSnapshotTime: String = ""
+    var _promptSnapshotDailyMemory: String?
+    var _promptSnapshotCapturedAt: Date = .distantPast
+    var _promptSnapshotLastActivity: Date = .distantPast
 
     /// Session ID for persistence integration. Set by the view on appear.
     var sessionId: String? {

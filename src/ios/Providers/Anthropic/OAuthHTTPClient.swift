@@ -1552,13 +1552,29 @@ enum RequestBodyPatcher {
         }
     }
 
-    /// Injects `"ttl": "1h"` into every `cache_control` object in messages and system prompt.
+    /// Injects `"ttl": "1h"` into every `cache_control` object in tools, system prompt and messages.
     static func injectCacheTTL(into request: NSMutableURLRequest) {
         guard extendedCacheTTLEnabled else { return }
         guard let body = request.httpBody,
               var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return }
 
         var modified = false
+
+        // [T-prompt-cache-ttl-order] Patch tool definitions too. The prompt
+        // renders tools → system → messages, and a 1-hour entry must come
+        // before any 5-minute entry. injectToolsCacheControl (which runs first)
+        // leaves the last tool on the default 5 minutes, so without this the
+        // request put a 5-minute breakpoint ahead of the 1-hour ones.
+        if var tools = json["tools"] as? [[String: Any]] {
+            for ti in tools.indices {
+                if var cc = tools[ti]["cache_control"] as? [String: Any], cc["ttl"] == nil {
+                    cc["ttl"] = "1h"
+                    tools[ti]["cache_control"] = cc
+                    modified = true
+                }
+            }
+            json["tools"] = tools
+        }
 
         // Patch messages
         if var messages = json["messages"] as? [[String: Any]] {

@@ -465,11 +465,24 @@ struct TokenUsage {
         let cacheNewlyReported = (u.cacheReadInputTokens ?? 0) > cacheReadTokens
         inputTokens = cacheNewlyReported ? u.inputTokens : max(inputTokens, u.inputTokens)
         outputTokens = max(outputTokens, u.outputTokens)
-        cacheCreationTokens = (u.cacheCreationInputTokens ?? 0)
-        cacheReadTokens = (u.cacheReadInputTokens ?? 0)
-        latestContextTokens = u.inputTokens
-            + (u.cacheReadInputTokens ?? 0)
-            + (u.cacheCreationInputTokens ?? 0)
+        // [T-usage-keep-cache-on-nil] A chunk that does not carry the cache
+        // fields at all (nil, as opposed to an explicit 0) says nothing about the
+        // cache. Overwriting with 0 made a later output-only usage event (an
+        // Anthropic-compatible proxy's `message_delta` that reports only
+        // output_tokens) erase the hit the same response's `message_start`
+        // reported, so the usage capsule showed no caching.
+        let reportsCache = u.cacheCreationInputTokens != nil || u.cacheReadInputTokens != nil
+        if reportsCache {
+            cacheCreationTokens = (u.cacheCreationInputTokens ?? 0)
+            cacheReadTokens = (u.cacheReadInputTokens ?? 0)
+        }
+        // Same for the context size: an output-only chunk (no input, no cache)
+        // must not reset it to 0.
+        if reportsCache || u.inputTokens > 0 {
+            latestContextTokens = u.inputTokens
+                + (u.cacheReadInputTokens ?? 0)
+                + (u.cacheCreationInputTokens ?? 0)
+        }
     }
 }
 

@@ -154,6 +154,19 @@ extension AIChatViewModel {
         return AnthropicAgentProvider(provider: LLMProviderFactory.makeAnthropicProvider(instance: instance, model: entry.model))
     }
 
+    /// [T-prompt-cache-warmup-thinking] The thinking level the agent loop sends
+    /// for `keepAliveEntry`, derived the way the request path does it
+    /// (AIChatViewModel+Fallback: the session's level clamped to the entry's
+    /// ceiling; the provider then clamps to the catalog max), so a warm-up
+    /// carries the same thinking / effort as the requests it keeps warm.
+    func keepAliveThinkingLevel() -> ThinkingLevel {
+        var level = sessionId.flatMap { ProviderConfigStore.shared.inferenceConfig(for: $0)?.thinkingLevel } ?? .off
+        if let entry = keepAliveEntry {
+            level = min(level, entry.effectiveMaxThinkingLevel)
+        }
+        return level
+    }
+
 
     /// Resolve the current session's primary model entry from its binding, or fall back to defaults.
     /// L1 cache (T-new-session-hang-credential-cache): SwiftUI body re-eval

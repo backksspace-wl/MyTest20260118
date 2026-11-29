@@ -1008,7 +1008,8 @@ final class AnthropicAgentProvider: AgentProvider {
     func sendWarmupRequest(
         messages: [AgentMessage],
         systemPrompt: String?,
-        tools: [AgentToolDefinition]
+        tools: [AgentToolDefinition],
+        thinkingLevel: ThinkingLevel? = nil
     ) async throws -> LLMUsage {
         pendingToolResultImages.removeAll()
         let anthropicMessages = convertMessages(messages)
@@ -1030,16 +1031,21 @@ final class AnthropicAgentProvider: AgentProvider {
         )
         let allMessages = cachedMessages + [warmupUserMsg]
 
-        logger.info("🔥 warmup request: model=\(self.model.id) messages=\(allMessages.count) (original=\(messages.count) + 1 keepalive) tools=\(anthropicTools.count) systemPromptLen=\(systemPrompt?.count ?? 0) maxTokens=1 temp=0")
+        // [T-prompt-cache-warmup-thinking] thinking / effort and tool_choice are
+        // part of the prompt-cache key. The warm-up used to send neither, so on
+        // adaptive-thinking models (Claude 4.6+ / 5.x, where the agent loop always
+        // sends thinking + output_config.effort) it read a different cache entry
+        // than the real requests and never refreshed theirs. Send the same
+        // thinking intent and build the body with the same helper as the real
+        // request (messageParameter: same system, tools, tool_choice).
+        if let thinkingLevel {
+            stageWarmupThinkingIntent(level: min(thinkingLevel, model.catalogMaxThinkingLevel))
+        }
 
-        let parameter = MessageParameter(
-            model: .other(model.id),
-            messages: allMessages,
-            maxTokens: 1,
-            system: provider.resolveSystemPrompt(systemPrompt),
-            temperature: provider.effectiveTemperature(0),
-            tools: anthropicTools
-        )
+        logger.info("🔥 warmup request: model=\(self.model.id) messages=\(allMessages.count) (original=\(messages.count) + 1 keepalive) tools=\(anthropicTools.count) systemPromptLen=\(systemPrompt?.count ?? 0) maxTokens=1 thinkingLevel=\(thinkingLevel?.rawValue ?? "unset")")
+
+        let parameter = messageParameter(messages: allMessages, tools: anthropicTools,
+                                         systemPrompt: systemPrompt, maxTokens: 1)
 
         let response = try await provider.service.createMessage(parameter)
         let usage = response.usage.toLLMUsage()
@@ -1051,6 +1057,27 @@ final class AnthropicAgentProvider: AgentProvider {
         logger.info("🔥 warmup response: stopReason=\(response.stopReason ?? "nil") responseLen=\(responseText.count) input=\(usage.inputTokens) output=\(usage.outputTokens) cache_read=\(usage.cacheReadInputTokens ?? 0) cache_create=\(usage.cacheCreationInputTokens ?? 0)")
 
         return usage
+    }
+
+    /// [T-prompt-cache-warmup-thinking] Stage the thinking intent the agent loop's
+    /// requests carry for `level`, through the same resolver and the same
+    /// RequestBodyPatcher flags as streamAgentMessageClamped, so the warm-up's
+    /// body matches them. Adaptive-thinking models only: the legacy shape needs
+    /// budget_tokens < max_tokens, which a max_tokens:1 warm-up cannot satisfy,
+    /// so older models keep the previous no-thinking warm-up.
+    private func stageWarmupThinkingIntent(level: ThinkingLevel) {
+        guard AnthropicProvider.modelUsesAdaptiveThinking(model.id) else { return }
+        let shape = ThinkingRuleResolver.anthropicThinkingShape(
+            modelId: model.id,
+            supportsReasoning: model.supportsReasoning,
+            level: level,
+            maxTokens: 1
+        )
+        if let effort = shape["effort"] as? String {
+            RequestBodyPatcher.setThinkingEffort(effort)
+        } else if shape["disabled"] != nil {
+            RequestBodyPatcher.setThinkingDisabled(modelId: model.id)
+        }
     }
 
     // MARK: - Helpers

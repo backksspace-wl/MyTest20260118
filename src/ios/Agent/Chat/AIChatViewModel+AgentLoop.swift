@@ -215,6 +215,12 @@ extension AIChatViewModel {
         // [T-subagent-termination] The closing request was sent in this run (once).
         var helperClosingNudgeSent = false
 
+        // [T-prompt-cache-frozen-volatile] Re-capture the time / daily-memory
+        // parts of the system prompt only if this session's cache is already
+        // cold, so consecutive turns send a byte-identical prefix.
+        refreshVolatilePromptSnapshotIfCold()
+        defer { notePromptSnapshotActivity() }
+
         var userSystemPrompt = baseSystemPrompt
         // `var` for [T-ios-switch-model-next-request]: a mid-turn model switch
         // replaces it so the next request carries the new model's limits.
@@ -255,7 +261,7 @@ extension AIChatViewModel {
             if let memoryFragment = Self.loadGlobalMemoryFragment() {
                 userSystemPrompt += "\n\n" + memoryFragment
             }
-            if let dailyFragment = Self.loadRecentDailyMemoryFragment() {
+            if let dailyFragment = frozenDailyMemoryFragment {  // [T-prompt-cache-frozen-volatile]
                 userSystemPrompt += "\n\n" + dailyFragment
             }
         }
@@ -467,6 +473,10 @@ extension AIChatViewModel {
         let turnCap = helperConfig?.maxTurns ?? Self.maxAgentTurns
         loopLabel: while turnCount < turnCap {
             defer { turnCount += 1 }
+            // [T-prompt-cache-frozen-volatile] Each iteration sends a request,
+            // which keeps the cached prefix warm; a long tool loop must not
+            // look idle to a nested run (auto-fallback re-entry).
+            notePromptSnapshotActivity()
             // [T-ios-switch-model-next-request] The user picked another model
             // while this turn was running. Apply it HERE, before the next
             // request — the stream / tool call that was in flight when they
@@ -1095,7 +1105,7 @@ extension AIChatViewModel {
                     if let memoryFragment = Self.loadGlobalMemoryFragment() {
                         userSystemPrompt += "\n\n" + memoryFragment
                     }
-                    if let dailyFragment = Self.loadRecentDailyMemoryFragment() {
+                    if let dailyFragment = frozenDailyMemoryFragment {  // [T-prompt-cache-frozen-volatile]
                         userSystemPrompt += "\n\n" + dailyFragment
                     }
                 }

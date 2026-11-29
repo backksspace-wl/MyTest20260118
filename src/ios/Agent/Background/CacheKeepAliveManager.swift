@@ -118,7 +118,10 @@ final class CacheKeepAliveManager {
             let usage = try await provider.sendWarmupRequest(
                 messages: vm.keepAliveHistory,
                 systemPrompt: vm.keepAliveSystemPrompt,
-                tools: vm.keepAliveTools
+                tools: vm.keepAliveTools,
+                // [T-prompt-cache-warmup-thinking] Same thinking / effort as the
+                // agent loop's requests, or the warm-up refreshes nothing.
+                thinkingLevel: vm.keepAliveThinkingLevel()
             )
 
             let durationMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)

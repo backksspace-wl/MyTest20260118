@@ -45,6 +45,17 @@ Actions → **Sync upstream OpenMinis** → Run workflow：
 - 有冲突（上游改了你也改过的同一处）：**不推送任何东西**，运行摘要里列出冲突文件，需要手动解决合并后再推送。
 - 上游如果新增了 `.github/workflows/` 下的文件，`GITHUB_TOKEN` 没有权限推送这类改动，同步会在推送时失败，也需要手动推送。
 
+## 本仓库相对上游的修改
+
+同步上游时如果这些文件冲突，保留这里的改动（代码里都带 `[T-prompt-cache-…]` / `[T-usage-keep-cache-on-nil]` 标记）。
+
+| 改动 | 文件 | 说明 |
+|---|---|---|
+| 冻结 system prompt 的易变部分 | `src/ios/Agent/Chat/AIChatViewModel+SystemPrompt.swift`、`AIChatViewModel+AgentLoop.swift`、`AIChatViewModel.swift` | 时间和最近 3 天的记忆日志按会话采集一次并复用，只在缓存必然已冷时刷新（空闲超过 15 分钟，开增强缓存时 60 分钟），或会话切换、满 3 小时。之前每个用户回合重拼，记一条记忆或跨一个整点就让整段对话的缓存失效（上游 #357、#503）。代价：同一会话里，别的会话新写的记忆要等下次刷新才出现在 system prompt 里（`memory_get` 随时可查）；时间最多滞后 3 小时，提示词里已告诉模型需要精确时间时运行 `date` |
+| 用量统计不再被清零 | `src/ios/Agent/Chat/ChatModels.swift` | 不带缓存字段的 usage 块不再把已记录的缓存命中覆盖成 0 |
+| 1 小时缓存的 TTL 顺序 | `src/ios/Providers/Anthropic/OAuthHTTPClient.swift` | 开启增强缓存时 tools 段也带 `ttl: "1h"`，符合「长 TTL 在前」 |
+| 保活请求与真实请求一致 | `src/ios/Providers/Anthropic/AnthropicAgentProvider.swift`、`src/ios/Agent/Background/CacheKeepAliveManager.swift`、`AIChatViewModel+ProviderFactory.swift` | 保活（warm-up）请求带上同样的 thinking / effort 和 `tool_choice`，否则在 Claude 4.6+ / 5.x 上刷新不到真实请求的缓存 |
+
 ## 安装
 
 IPA 未签名，需用 Sideloadly、AltStore / SideStore、TrollStore 等工具自行签名安装。

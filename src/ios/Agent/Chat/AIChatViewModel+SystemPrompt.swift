@@ -19,17 +19,133 @@ import SQLite3
 import UIKit
 import os.log
 
+private let promptCacheLogger = AppLogger(category: "PromptCache")
+
 extension AIChatViewModel {
-    private var approximateTimeString: String {
-        let now = Date()
-        if now.timeIntervalSince(_cachedTimeDate) > 3600 {
-            let fmt = DateFormatter()
-            fmt.dateFormat = "yyyy-MM-dd HH:00"
-            fmt.timeZone = .current
-            _cachedTimeString = fmt.string(from: now)
-            _cachedTimeDate = now
+    // MARK: - Frozen volatile prompt parts [T-prompt-cache-frozen-volatile]
+    //
+    // The system prompt is rebuilt at the start of every turn, and prompt
+    // caching is a prefix match: tools → system → messages. Anything in the
+    // system prompt that changes between turns (the clock, a daily-log memory
+    // the agent just wrote) therefore invalidates the cache of the system
+    // prompt AND the whole conversation after it, so every user turn re-wrote
+    // the full history (GH#357, GH#503).
+    //
+    // The volatile parts are captured once into a snapshot and reused by every
+    // turn. The snapshot is refreshed only when that costs nothing extra: when
+    // the session has been idle longer than its cache can survive (the prefix
+    // is cold anyway), when the session changes, or after a hard maximum age
+    // so a long continuous session does not drift too far from the real time.
+
+    /// Idle time after which this session's cached prefix is certainly cold:
+    /// the 1-hour TTL with enhanced cache, otherwise the 5-minute TTL plus the
+    /// keep-alive warm-ups (CacheKeepAliveManager: 2 × 4 min ≈ 13 min).
+    private var promptSnapshotColdAfter: TimeInterval {
+        enhancedCacheEnabled ? 60 * 60 : 15 * 60
+    }
+
+    /// Upper bound on how stale the captured time may get in a session that is
+    /// never idle long enough to refresh for free.
+    private static let promptSnapshotMaxAge: TimeInterval = 3 * 60 * 60
+
+    private static func promptSnapshotTimeString(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        fmt.timeZone = .current
+        return fmt.string(from: date)
+    }
+
+    /// One session's captured volatile parts, kept outside the view model so a
+    /// view model rebuilt for the same session (navigating away and back)
+    /// reuses it instead of re-capturing — a new capture would change the
+    /// prefix while the cache is still warm.
+    private struct VolatilePromptSnapshot {
+        var time: String
+        var dailyMemory: String?
+        var capturedAt: Date
+        var lastActivity: Date
+    }
+
+    /// Keyed by session id. Entries idle for more than an hour (longer than any
+    /// cache lifetime) are pruned whenever one is written.
+    private static var volatilePromptSnapshots: [String: VolatilePromptSnapshot] = [:]
+
+    private func storeVolatilePromptSnapshot(now: Date) {
+        guard _promptSnapshotLoaded, let sid = sessionId ?? _promptSnapshotSessionId else { return }
+        Self.volatilePromptSnapshots[sid] = VolatilePromptSnapshot(
+            time: _promptSnapshotTime,
+            dailyMemory: _promptSnapshotDailyMemory,
+            capturedAt: _promptSnapshotCapturedAt,
+            lastActivity: _promptSnapshotLastActivity
+        )
+        Self.volatilePromptSnapshots = Self.volatilePromptSnapshots.filter {
+            now.timeIntervalSince($0.value.lastActivity) <= 60 * 60
         }
-        return _cachedTimeString
+    }
+
+    /// Called once at the top of every agent run, before the system prompt is
+    /// assembled. Re-captures the volatile parts only when the prompt cache is
+    /// already cold (or on first use / a session change / the maximum age).
+    func refreshVolatilePromptSnapshotIfCold() {
+        let now = Date()
+        let sid = sessionId
+        // Adopt this session's stored snapshot when this view model does not
+        // hold it yet (rebuilt view model, or one reused for another session).
+        if let sid, !_promptSnapshotLoaded || _promptSnapshotSessionId != sid,
+           let stored = Self.volatilePromptSnapshots[sid] {
+            _promptSnapshotTime = stored.time
+            _promptSnapshotDailyMemory = stored.dailyMemory
+            _promptSnapshotCapturedAt = stored.capturedAt
+            _promptSnapshotLastActivity = stored.lastActivity
+            _promptSnapshotSessionId = sid
+            _promptSnapshotLoaded = true
+        }
+        var reason: String?
+        if !_promptSnapshotLoaded {
+            reason = "first turn"
+        } else if let snapSid = _promptSnapshotSessionId, let sid, snapSid != sid {
+            reason = "session changed"
+        } else if now.timeIntervalSince(_promptSnapshotLastActivity) > promptSnapshotColdAfter {
+            reason = "idle \(Int(now.timeIntervalSince(_promptSnapshotLastActivity)))s > \(Int(promptSnapshotColdAfter))s (cache already cold)"
+        } else if now.timeIntervalSince(_promptSnapshotCapturedAt) > Self.promptSnapshotMaxAge {
+            reason = "max age \(Int(Self.promptSnapshotMaxAge))s reached"
+        }
+        guard let reason else {
+            // A draft gets its session id mid-run; adopt it without refreshing.
+            if _promptSnapshotSessionId == nil { _promptSnapshotSessionId = sid }
+            storeVolatilePromptSnapshot(now: now)
+            promptCacheLogger.info("[PromptCache] volatile snapshot kept (captured \(_promptSnapshotTime)) sid=\(sid?.prefix(8) ?? "nil")")
+            return
+        }
+        _promptSnapshotTime = Self.promptSnapshotTimeString(now)
+        _promptSnapshotDailyMemory = Self.loadRecentDailyMemoryFragment()
+        _promptSnapshotCapturedAt = now
+        _promptSnapshotLastActivity = now
+        _promptSnapshotSessionId = sid
+        _promptSnapshotLoaded = true
+        storeVolatilePromptSnapshot(now: now)
+        promptCacheLogger.info("[PromptCache] volatile snapshot refreshed (\(reason)) time=\(_promptSnapshotTime) dailyMemoryChars=\(_promptSnapshotDailyMemory?.count ?? 0) sid=\(sid?.prefix(8) ?? "nil")")
+    }
+
+    /// Called for every request of an agent run and when the run ends: the
+    /// session's cached prefix was last touched now.
+    func notePromptSnapshotActivity() {
+        let now = Date()
+        _promptSnapshotLastActivity = now
+        storeVolatilePromptSnapshot(now: now)
+    }
+
+    /// The recent daily-log memory as captured in the snapshot. Memories the
+    /// agent writes during the session are already in the conversation (its
+    /// own memory_write calls) and memory_get searches the live files, so the
+    /// frozen copy loses nothing the model needs.
+    var frozenDailyMemoryFragment: String? {
+        _promptSnapshotLoaded ? _promptSnapshotDailyMemory : Self.loadRecentDailyMemoryFragment()
+    }
+
+    private var approximateTimeString: String {
+        _promptSnapshotLoaded ? _promptSnapshotTime : Self.promptSnapshotTimeString(Date())
     }
 
     /// [T-ctx-measure-outbound] The send-time capacity check runs before any
@@ -101,7 +217,10 @@ extension AIChatViewModel {
             // not a sub agent). Everything else travels with the tool itself.
             + UserAskPromptText.systemPromptText(exposed: userAskExposed)
             + "\n"
-            + "Current time (approximate): \(approximateTimeString) (\(TimeZone.current.identifier)). "
+            // [T-prompt-cache-frozen-volatile] Frozen per session (see
+            // refreshVolatilePromptSnapshotIfCold) so the prefix stays cacheable;
+            // the wording tells the model it may be stale.
+            + "Current time (approximate, captured when this conversation's context was built and not updated afterwards — run `date` when the exact time matters): \(approximateTimeString) (\(TimeZone.current.identifier)). "
             + "Device languages: \((UserDefaults.standard.object(forKey: "AppleLanguages") as? [String] ?? Locale.preferredLanguages).joined(separator: ", ")).\n\n"
             + "Shared directory /var/minis/ (bidirectional read/write between shell and app):\n"
             + "  /var/minis/attachments/ — Media files (images, audio, video). Display inline with ![desc](minis://attachments/filename).\n"
