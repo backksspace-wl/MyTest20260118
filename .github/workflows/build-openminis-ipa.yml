@@ -16,7 +16,7 @@ on:
         options: [Release, Debug]
         default: Release
       xcode:
-        description: "Xcode version on the runner (empty = runner default, e.g. 26.6)"
+        description: "Xcode version on the runner (empty = runner default, e.g. 27.2)"
         required: false
         default: ""
       release:
@@ -47,7 +47,8 @@ defaults:
 
 jobs:
   build:
-    runs-on: macos-26 # arm64, Xcode 26.x
+    # OpenMinis 1.16+ uses iOS 27.1 SDK APIs, so Xcode 27.1 or later is needed.
+    runs-on: xcode-27 # arm64, macOS 27, Xcode 27.x (default 27.1)
     timeout-minutes: 180
     env:
       CONFIGURATION: ${{ inputs.configuration || 'Release' }}

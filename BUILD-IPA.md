@@ -4,7 +4,7 @@
 
 | Workflow | 作用 |
 |---|---|
-| `Build OpenMinis unsigned IPA` | 在 `macos-26` runner（Xcode 26.x）上按 [BUILDING.md](BUILDING.md) 编译本仓库的代码，产出**未签名** `.ipa` |
+| `Build OpenMinis unsigned IPA` | 在 `xcode-27` runner（Xcode 27.x，1.16 起需要 iOS 27.1 SDK）上按 [BUILDING.md](BUILDING.md) 编译本仓库的代码，产出**未签名** `.ipa` |
 | `Sync upstream OpenMinis` | 把上游的新版本（分支或 tag）合并进来，保留本地修改，成功后自动开始构建 |
 
 根目录的 `README.md` 保持上游原样，方便以后合并上游时不冲突；本仓库自己的说明都在这个文件里。
